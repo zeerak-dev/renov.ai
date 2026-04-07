@@ -1,0 +1,157 @@
+version: "3.9"
+
+services:
+  # ── Nginx Reverse Proxy ──────────────────────────────────────────────
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "80:80"
+    volumes:
+      - ./infra/nginx/dev.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - frontend
+      - django
+    networks:
+      - renovai
+
+  # ── Next.js Frontend ─────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    env_file: .env
+    ports:
+      - "3000:3000"
+    depends_on:
+      - django
+    networks:
+      - renovai
+
+  # ── Django Backend ───────────────────────────────────────────────────
+  django:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    env_file: .env
+    expose:
+      - "8000"
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    volumes:
+      - ./backend:/app
+    command: >
+      sh -c "python manage.py migrate --noinput &&
+             gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 120 --reload"
+    networks:
+      - renovai
+
+  # ── FastAPI AI Service (INTERNAL ONLY) ───────────────────────────────
+  fastapi:
+    build:
+      context: ./ai_service
+      dockerfile: Dockerfile
+    env_file: .env
+    # NO host ports — internal only
+    expose:
+      - "8000"
+    networks:
+      - renovai
+
+  # ── Celery Worker ────────────────────────────────────────────────────
+  celery_worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    env_file: .env
+    command: celery -A config.celery worker -l info -c 2
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      fastapi:
+        condition: service_started
+    volumes:
+      - ./backend:/app
+    networks:
+      - renovai
+
+  # ── Celery Beat ──────────────────────────────────────────────────────
+  celery_beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    env_file: .env
+    command: celery -A config.celery beat -l info
+    depends_on:
+      - celery_worker
+    volumes:
+      - ./backend:/app
+    networks:
+      - renovai
+
+  # ── PostgreSQL + pgvector ────────────────────────────────────────────
+  postgres:
+    image: pgvector/pgvector:pg16
+    env_file: .env
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U renovai" ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - renovai
+
+  # ── Redis ────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    networks:
+      - renovai
+
+  # ── MinIO (S3-compatible, dev only) ──────────────────────────────────
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - miniodata:/data
+    networks:
+      - renovai
+
+  # ── MinIO bucket init ────────────────────────────────────────────────
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c " sleep 3; mc alias set local http://minio:9000 minioadmin minioadmin; mc mb local/renovai-uploads --ignore-existing; mc anonymous set download local/renovai-uploads; exit 0; "
+    networks:
+      - renovai
+
+volumes:
+  pgdata:
+  redisdata:
+  miniodata:
+
+
+networks:
+  renovai:
+    driver: bridge
